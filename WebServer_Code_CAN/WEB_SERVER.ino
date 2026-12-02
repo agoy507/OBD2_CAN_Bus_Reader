@@ -10,29 +10,27 @@ IPAddress STA_gateway;
 IPAddress STA_subnet;
 
 void initWiFi() {
-  if (IP_address != "") {
-    STA_ip.fromString(IP_address);
-    STA_gateway.fromString(Gateway);
-    STA_subnet.fromString(SubnetMask);
-    if (WiFi.config(STA_ip, STA_gateway, STA_subnet))
-      ;
+  if (!STA_ssid.isEmpty()) {
+    if (!IP_address.isEmpty() &&
+        STA_ip.fromString(IP_address) &&
+        STA_gateway.fromString(Gateway) &&
+        STA_subnet.fromString(SubnetMask)) {
+      WiFi.config(STA_ip, STA_gateway, STA_subnet);
+    }
+    debugPrintln(F("WiFi Mode: STA"));
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(STA_ssid.c_str(), STA_password.c_str());
+    unsigned long previousMillis = millis();
+    debugPrint(F("Trying to connect to "));
+    debugPrintln(STA_ssid.c_str());
+    while (WiFi.status() != WL_CONNECTED && millis() - previousMillis <= 3000) {
+      debugPrint(F(". "));
+      delay(500);
+    }
+    debugPrintln(F(""));
   }
-  debugPrintln(F("WiFi Mode: STA"));
-  WiFi.mode(WIFI_STA);
-  // #ifdef ESP32
-  //   WiFi.setTxPower(WIFI_POWER_5dBm);
-  // #endif
-  WiFi.begin(STA_ssid.c_str(), STA_password.c_str());
-  unsigned long previousMillis = millis();
-  debugPrint(F("Trying to connect to "));
-  debugPrintln(STA_ssid.c_str());
-  while (WiFi.status() != WL_CONNECTED && millis() - previousMillis <= 3000) {
-    debugPrint(F(". "));
-    delay(500);
-  }
-  debugPrintln(F(""));
 
-  if (WiFi.status() == WL_CONNECTED) {
+  if (!STA_ssid.isEmpty() && WiFi.status() == WL_CONNECTED) {
     debugPrint(F("Connect to "));
     debugPrintln(STA_ssid.c_str());
     BlinkLed(100, 5);
@@ -96,70 +94,117 @@ void initWebServer() {
       return;
     }
 
-    memset(desiredLiveData, 0, sizeof(desiredLiveData));
+    byte newDesired[MAX_SUPPORTED_PIDS];
+    memset(newDesired, 0, sizeof(newDesired));
+    int validCount = 0;
 
-    for (int i = 0; i < pidCount; i++) {
-      String pidStr = request->arg(i);
-      desiredLiveData[i] = pidStr.toInt();
+    for (int i = 0; i < pidCount && validCount < MAX_SUPPORTED_PIDS; i++) {
+      long pidVal = request->arg(i).toInt();
+      if (pidVal > 0 && pidVal <= 255) {
+        newDesired[validCount++] = (byte)pidVal;
+      }
     }
+
+    if (validCount == 0) {
+      request->send(400, "text/plain", "No valid pids selected");
+      return;
+    }
+
+    memcpy(desiredLiveData, newDesired, sizeof(desiredLiveData));
     request->send(200, "text/plain", "Successfully received pids");
   });
 
 #ifdef ESP32
+  struct OtaUploadState {
+    bool spiffsUpdated;
+    bool firmwareUpdated;
+    bool active;
+    bool failed;
+    int httpStatus;
+    char errorMsg[64];
+  };
+
   server.on(
     "/firmwareUpdate", HTTP_POST, [](AsyncWebServerRequest *request) {
-      request->send(400, "text/plain", "No files uploaded.");
-    },
-    [](AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final) {
-      if (!index) {
-        bool isSpiffs = (filename.indexOf("spiffs") >= 0) || (filename.indexOf("SPIFFS") >= 0);
-        if (isSpiffs) {
-          size_t freeSpace = ESP.getFlashChipSize() - ESP.getSketchSize() - SPIFFS.usedBytes();
-          if (request->contentLength() > freeSpace) {
-            request->send(413, "text/plain", "SPIFFS file too large.");
-            return;
-          }
-          if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_SPIFFS)) {
-            request->send(500, "text/plain", "SPIFFS update failed to begin.");
-            return;
-          }
-          request->_tempObject = (void *)1;
-        } else {
-          size_t freeSpace = ESP.getFlashChipSize() - ESP.getSketchSize();
-          if (request->contentLength() > freeSpace) {
-            request->send(413, "text/plain", "Firmware file too large.");
-            return;
-          }
-          if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
-            request->send(500, "text/plain", "Firmware update failed to begin.");
-            return;
-          }
-          request->_tempObject = (void *)2;
-        }
+      OtaUploadState *state = (OtaUploadState *)request->_tempObject;
+      if (state == nullptr || (!state->spiffsUpdated && !state->firmwareUpdated && !state->failed)) {
+        request->send(400, "text/plain", "No files uploaded.");
+        return;
       }
-
-      if (request->_tempObject != NULL && Update.write(data, len) != len) {
-        request->send(500, "text/plain", "Update failed during writing.");
+      if (state->failed) {
+        request->send(state->httpStatus ? state->httpStatus : 500, "text/plain", state->errorMsg);
         return;
       }
 
-      if (final && request->_tempObject != NULL) {
+      String msg;
+      if (state->spiffsUpdated && state->firmwareUpdated) {
+        msg = "Firmware and SPIFFS updated successfully. Restarting...";
+      } else if (state->firmwareUpdated) {
+        msg = "Firmware updated successfully. Restarting...";
+      } else {
+        msg = "SPIFFS updated successfully. Restarting...";
+      }
+
+      request->send(200, "text/plain", msg);
+      connectMelody();
+      pendingRestartAt = millis() + 800;
+      pendingRestart = true;
+    },
+    [](AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final) {
+      OtaUploadState *state = (OtaUploadState *)request->_tempObject;
+      if (state == nullptr) {
+        state = (OtaUploadState *)calloc(1, sizeof(OtaUploadState));
+        if (state == nullptr) {
+          return;
+        }
+        request->_tempObject = state;
+      }
+
+      if (state->failed) {
+        return;
+      }
+
+      if (filename.isEmpty() && index == 0 && len == 0 && final) {
+        return;
+      }
+
+      String lowerName = filename;
+      lowerName.toLowerCase();
+      bool isSpiffs = (lowerName.indexOf("spiffs") >= 0);
+
+      if (!index) {
+        int command = isSpiffs ? U_SPIFFS : U_FLASH;
+        if (!Update.begin(UPDATE_SIZE_UNKNOWN, command)) {
+          state->failed = true;
+          state->httpStatus = 500;
+          snprintf(state->errorMsg, sizeof(state->errorMsg), "%s update failed to begin.", isSpiffs ? "SPIFFS" : "Firmware");
+          return;
+        }
+        state->active = true;
+      }
+
+      if (state->active && len > 0 && Update.write(data, len) != len) {
+        Update.abort();
+        state->active = false;
+        state->failed = true;
+        state->httpStatus = 500;
+        snprintf(state->errorMsg, sizeof(state->errorMsg), "Update failed during writing.");
+        return;
+      }
+
+      if (final && state->active) {
+        state->active = false;
         if (!Update.end(true)) {
-          request->send(500, "text/plain", "Update failed to finalize.");
+          state->failed = true;
+          state->httpStatus = 500;
+          snprintf(state->errorMsg, sizeof(state->errorMsg), "Update failed to finalize.");
           return;
         }
 
-        bool isSpiffs = (filename.indexOf("spiffs") >= 0) || (filename.indexOf("SPIFFS") >= 0);
         if (isSpiffs) {
-          request->_tempObject = (void *)1;
+          state->spiffsUpdated = true;
         } else {
-          String msg = (request->_tempObject == (void *)1)
-                         ? "Firmware and SPIFFS updated successfully. Restarting..."
-                         : "Firmware updated successfully. Restarting...";
-          request->send(200, "text/plain", msg);
-          connectMelody();
-          delay(1000);
-          ESP.restart();
+          state->firmwareUpdated = true;
         }
       }
     });
@@ -178,7 +223,7 @@ void initWebSocket() {
 
 String JsonData() {
   String JSONtxt;
-  jsonDoc.clear();
+  JsonDocument jsonDoc;
 
   if (page == -1) {
     JsonObject liveData = jsonDoc.createNestedObject("LiveData");
@@ -189,7 +234,7 @@ String JsonData() {
         pidObject["unit"] = mapping.unit;
       }
     }
-    jsonDoc["DTCs"] = joinStringsWithComma(storedDTCBuffer, sizeof(storedDTCBuffer));
+    jsonDoc["DTCs"] = joinStringsWithComma(storedDTCBuffer, MAX_DTC_COUNT);
   } else if (page == 1) {
     JsonObject liveData = jsonDoc.createNestedObject("LiveData");
     for (const auto &mapping : liveDataMappings) {
@@ -200,12 +245,15 @@ String JsonData() {
       }
     }
   } else if (page == 2) {
-    jsonDoc["DTCs"] = joinStringsWithComma(storedDTCBuffer, sizeof(storedDTCBuffer));
+    jsonDoc["DTCs"] = joinStringsWithComma(storedDTCBuffer, MAX_DTC_COUNT);
     if (isInArray(supportedLiveData, sizeof(supportedLiveData), DISTANCE_TRAVELED_WITH_MIL_ON)) {
-      jsonDoc[liveDataMappings[32].jsonKey] = liveDataMappings[32].value;  //Distance Traveled With MIL On
+      const PidMapping *milDist = findPidMapping(liveDataMappings, LIVE_DATA_MAPPINGS_COUNT, DISTANCE_TRAVELED_WITH_MIL_ON);
+      if (milDist != nullptr) {
+        jsonDoc[milDist->jsonKey] = milDist->value;
+      }
     }
   } else if (page == 3) {
-    jsonDoc["DTCs"] = joinStringsWithComma(storedDTCBuffer, sizeof(storedDTCBuffer));
+    jsonDoc["DTCs"] = joinStringsWithComma(storedDTCBuffer, MAX_DTC_COUNT);
     JsonObject freezeFrame = jsonDoc.createNestedObject("FreezeFrame");
     for (const auto &mapping : freezeFrameMappings) {
       if (isInArray(supportedFreezeFrame, sizeof(supportedFreezeFrame), mapping.pid)) {
@@ -216,7 +264,10 @@ String JsonData() {
     }
   } else if (page == 4) {
     if (isInArray(supportedLiveData, sizeof(supportedLiveData), VEHICLE_SPEED)) {
-      jsonDoc[liveDataMappings[11].jsonKey] = liveDataMappings[11].value;  //Speed
+      const PidMapping *speedMapping = findPidMapping(liveDataMappings, LIVE_DATA_MAPPINGS_COUNT, VEHICLE_SPEED);
+      if (speedMapping != nullptr) {
+        jsonDoc[speedMapping->jsonKey] = speedMapping->value;
+      }
     }
   } else if (page == 5) {
     jsonDoc["VIN"] = Vehicle_VIN;
@@ -235,7 +286,7 @@ String JsonData() {
     }
 
     JsonArray desiredLiveDataArray = jsonDoc.createNestedArray("DesiredLiveData");
-    for (int i = 0; i < sizeof(desiredLiveData); i++) {
+    for (size_t i = 0; i < sizeof(desiredLiveData); i++) {
       if (desiredLiveData[i] != 0) {
         desiredLiveDataArray.add(desiredLiveData[i]);
       }
@@ -254,7 +305,11 @@ void onEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType 
   if (type == WS_EVT_DATA) {
     AwsFrameInfo *info = (AwsFrameInfo *)arg;
     if (info->final && info->index == 0 && info->len == len && info->opcode == WS_TEXT) {
-      String message = String((char *)data).substring(0, len);
+      String message = "";
+      message.reserve(len);
+      for (size_t i = 0; i < len; i++) {
+        message += (char)data[i];
+      }
 
       if (message == "clear_dtc") {
         Melody2();
@@ -270,6 +325,9 @@ void onEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType 
 
 void sendDataToServer() {
   ws.cleanupClients();
+  if (ws.count() == 0) {
+    return;
+  }
   String jsonDataString = JsonData();
   ws.textAll(jsonDataString);
 }

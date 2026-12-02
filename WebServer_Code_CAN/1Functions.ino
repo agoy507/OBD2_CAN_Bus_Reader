@@ -1,4 +1,4 @@
-String decodeDTC(char input_byte1, char input_byte2) {
+String decodeDTC(uint8_t input_byte1, uint8_t input_byte2) {
   String ErrorCode = "";
   const static char type_lookup[4] = { 'P', 'C', 'B', 'U' };
   const static char digit_lookup[16] = { '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F' };
@@ -6,7 +6,7 @@ String decodeDTC(char input_byte1, char input_byte2) {
   ErrorCode += type_lookup[(input_byte1 >> 6) & 0b11];
   ErrorCode += digit_lookup[(input_byte1 >> 4) & 0b11];
   ErrorCode += digit_lookup[input_byte1 & 0b1111];
-  ErrorCode += digit_lookup[input_byte2 >> 4];
+  ErrorCode += digit_lookup[(input_byte2 >> 4) & 0b1111];
   ErrorCode += digit_lookup[input_byte2 & 0b1111];
 
   return ErrorCode;
@@ -73,7 +73,7 @@ String convertBytesToHexStringWithComma(byte arr[], int length) {
 String joinStringsWithComma(String arr[], int length) {
   String result = "";
   for (int i = 0; i < length; i++) {
-    if (arr[i] == 0) {
+    if (arr[i].isEmpty()) {
       break;
     }
     if (i > 0) {
@@ -119,6 +119,7 @@ void Melody2() {
 
 void Melody3() {
   tone(Buzzer, 500, 40);
+  delay(45);
   tone(Buzzer, 600, 60);
 }
 
@@ -136,7 +137,7 @@ void BlinkLed(int time, int count) {
 struct PidMapping {
   byte pid;
   const char* jsonKey;
-  int value;
+  float value;
   const char* unit;
 };
 
@@ -334,10 +335,23 @@ PidMapping freezeFrameMappings[] = {
   { 0x5F, "Emission Requirements", 0, "BIT" }
 };
 
+const size_t LIVE_DATA_MAPPINGS_COUNT = sizeof(liveDataMappings) / sizeof(liveDataMappings[0]);
+const size_t FREEZE_FRAME_MAPPINGS_COUNT = sizeof(freezeFrameMappings) / sizeof(freezeFrameMappings[0]);
+
+const PidMapping* findPidMapping(const PidMapping* mappings, size_t count, byte pid) {
+  for (size_t i = 0; i < count; i++) {
+    if (mappings[i].pid == pid) {
+      return &mappings[i];
+    }
+  }
+  return nullptr;
+}
+
 void updatePIDMapping(uint8_t mode, uint8_t pid, float value) {
   PidMapping* mappings = (mode == read_LiveData) ? liveDataMappings : freezeFrameMappings;
+  size_t count = (mode == read_LiveData) ? LIVE_DATA_MAPPINGS_COUNT : FREEZE_FRAME_MAPPINGS_COUNT;
 
-  for (int i = 0; i < 64; i++) {
+  for (size_t i = 0; i < count; i++) {
     if (mappings[i].pid == pid) {
       mappings[i].value = value;
       return;
